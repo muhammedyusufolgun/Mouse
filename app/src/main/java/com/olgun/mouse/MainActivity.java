@@ -39,11 +39,13 @@ public class MainActivity extends Activity {
     private String diagnostic = "";
     private boolean shuttingDown = false;
     private int connectAttempts = 0;
-    private boolean requestingProxy, visible;
+    private boolean requestingProxy, visible, discoverRequested;
+    private long connectingSince;
+    private static final String TAG="MouseHID";
     private long lastRequest;
-    private final Runnable recovery = new Runnable(){ public void run(){ if(shuttingDown || !visible)return; try{ maintainBluetooth(); }catch(Exception e){ diagnostic="Bluetooth yeniden hazırlanıyor"; updateStatus(); } handler.postDelayed(this,5000); }};
+    private final Runnable recovery = new Runnable(){ public void run(){ if(shuttingDown)return; try{ maintainBluetooth(); }catch(Exception e){ diagnostic="Bluetooth yeniden hazırlanıyor"; updateStatus(); } handler.postDelayed(this,5000); }};
     @Override protected void onResume(){super.onResume();visible=true;handler.removeCallbacks(recovery);handler.post(recovery);}
-    @Override protected void onPause(){visible=false;handler.removeCallbacks(recovery);super.onPause();}
+    @Override protected void onPause(){visible=false;super.onPause();}
     private int lastHidState = BluetoothProfile.STATE_DISCONNECTED;
     private TouchSurface touchSurface;
     private boolean keyboardMode=false;
@@ -84,7 +86,7 @@ public class MainActivity extends Activity {
             handler.post(()->{if(hid!=null)hid.reportError(device,(byte)(type==2 && id==2 && data.length==1?0:2));});
         }
         @Override public void onAppStatusChanged(BluetoothDevice plugged, boolean registered) {
-            runOnUiThread(() -> { MainActivity.this.registered = registered; diagnostic = registered ? "HID hazır" : "HID kaydı kapandı"; if(!registered){hidConnected=false;connected=null;} updateStatus(); if (registered && selected != null && hid != null) connectHid(); });
+            runOnUiThread(() -> { MainActivity.this.registered = registered; diagnostic = registered ? "HID hazır" : "HID kaydı kapandı"; if(!registered){hidConnected=false;connected=null;} updateStatus(); if (registered && selected != null && hid != null) connectHid(); if(registered && discoverRequested && visible){discoverRequested=false;makeDiscoverable();} });
         }
         @Override public void onConnectionStateChanged(BluetoothDevice device, int state) {
             runOnUiThread(() -> {
@@ -213,7 +215,7 @@ public class MainActivity extends Activity {
     private void updateStatus(){
         if(deviceLabel==null)return;
         boolean bonded=selected!=null && (Build.VERSION.SDK_INT<31 || checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT)==PackageManager.PERMISSION_GRANTED) && selected.getBondState()==BluetoothDevice.BOND_BONDED;
-        deviceLabel.setText(hidConnected && connected!=null ? "Eşleşme var • Bağlı: "+connected.getName() : bonded ? "Eşleşme var • Otomatik bağlantı bekleniyor" : "Cihaz seçin / eşleştirin");
+        deviceLabel.setText(hidConnected && connected!=null ? "Eşleşme var • Bağlı: "+connected.getName() : bonded ? "Eşleşme var • "+(hid==null?"HID profil servisi bekleniyor":!registered?(diagnostic.isEmpty()?"HID kaydı bekleniyor":diagnostic):diagnostic) : (registered?"HID hazır • Cihaz seçin / eşleştirin":diagnostic.isEmpty()?"HID hazırlanıyor":diagnostic));
     }
     private void connectHid(){
         if(shuttingDown || hid==null || selected==null || !registered || !visible)return;
@@ -221,7 +223,8 @@ public class MainActivity extends Activity {
         if(connected!=null && !connected.equals(selected)){hid.disconnect(connected);return;}
         int state=hid.getConnectionState(selected);
         if(state==BluetoothProfile.STATE_CONNECTED){connected=selected;hidConnected=true;updateStatus();return;}
-        if(state==BluetoothProfile.STATE_DISCONNECTED){hid.connect(selected);diagnostic="Otomatik bağlanıyor";}
+        if(state==BluetoothProfile.STATE_DISCONNECTED){hidConnected=false;connected=null;connectingSince=SystemClock.elapsedRealtime();boolean accepted=hid.connect(selected);diagnostic=accepted?"HID bağlanıyor":"HID bağlantı isteği reddedildi";android.util.Log.i(TAG,diagnostic);}
+        else if(state==BluetoothProfile.STATE_CONNECTING && connectingSince!=0 && SystemClock.elapsedRealtime()-connectingSince>20000){hid.disconnect(selected);connectingSince=0;diagnostic="HID bağlantısı zaman aşımı";}
         updateStatus();
     }
     private void maintainBluetooth(){
@@ -229,15 +232,17 @@ public class MainActivity extends Activity {
         if(!adapter.isEnabled()){registered=false;hidConnected=false;connected=null;if(hid!=null){adapter.closeProfileProxy(BluetoothProfile.HID_DEVICE,hid);hid=null;}requestingProxy=false;updateStatus();return;}
         if(hid==null){if(!requestingProxy || SystemClock.elapsedRealtime()-lastRequest>15000)startBluetooth();return;}
         if(!registered){registerHid();return;}
+        if(selected==null || selected.getBondState()!=BluetoothDevice.BOND_BONDED){Set<BluetoothDevice> hosts=adapter.getBondedDevices();if(hosts.size()==1){BluetoothDevice candidate=hosts.iterator().next();BluetoothClass cls=candidate.getBluetoothClass();if(cls!=null && cls.getMajorDeviceClass()==BluetoothClass.Device.Major.COMPUTER){selected=candidate;getPreferences(0).edit().putString("device",candidate.getAddress()).apply();}}}
         connectHid();
     }
     private void registerHid(){
-        if(hid==null || registered || !visible)return;
+        if(hid==null || registered)return;
         long now=SystemClock.elapsedRealtime();
         if(now-lastRequest<4000)return;
         lastRequest=now;
         BluetoothHidDeviceAppSdpSettings sdp=new BluetoothHidDeviceAppSdpSettings("Mouse","Bluetooth Mouse and Keyboard","Olgun",BluetoothHidDevice.SUBCLASS1_COMBO,combinedDescriptor());
-        hid.registerApp(sdp,null,null,executor,callback);
+        boolean accepted=hid.registerApp(sdp,null,null,executor,callback);
+        diagnostic=accepted?"HID kayıt yanıtı bekleniyor":"Android HID kaydını reddetti";android.util.Log.i(TAG,diagnostic);updateStatus();
     }
     private byte[] combinedDescriptor(){
         byte[] combined=Arrays.copyOf(MOUSE_DESCRIPTOR,MOUSE_DESCRIPTOR.length+KEYBOARD_DESCRIPTOR.length);
@@ -379,6 +384,13 @@ public class MainActivity extends Activity {
             @Override public void onServiceDisconnected(int profile){requestingProxy=false;hid=null;connected=null;hidConnected=false;registered=false;updateStatus();}
         },BluetoothProfile.HID_DEVICE);
     }
+    private void makeDiscoverable(){
+        if(Build.VERSION.SDK_INT>=31 && checkSelfPermission(Manifest.permission.BLUETOOTH_ADVERTISE)!=PackageManager.PERMISSION_GRANTED){requestPermissions(new String[]{Manifest.permission.BLUETOOTH_ADVERTISE},43);return;}
+        if(!registered){discoverRequested=true;startBluetooth();return;}
+        Intent intent=new Intent(BluetoothAdapter.ACTION_REQUEST_DISCOVERABLE);
+        intent.putExtra(BluetoothAdapter.EXTRA_DISCOVERABLE_DURATION,300);
+        startActivityForResult(intent,44);
+    }
     private void chooseDevice(){
         if(adapter==null)return;
         if(Build.VERSION.SDK_INT>=31 && checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT)!=PackageManager.PERMISSION_GRANTED){
@@ -388,8 +400,8 @@ public class MainActivity extends Activity {
         Set<BluetoothDevice> bonded=adapter.getBondedDevices();
         ArrayList<BluetoothDevice> list=new ArrayList<>(bonded);
         if(list.isEmpty()){
-            new AlertDialog.Builder(this).setMessage("Önce Android Bluetooth ayarlarından bilgisayarınızla eşleşin.")
-                .setPositiveButton("Bluetooth Ayarları",(d,w)->startActivity(new Intent(android.provider.Settings.ACTION_BLUETOOTH_SETTINGS)))
+            new AlertDialog.Builder(this).setMessage("Telefonu görünür yapın ve bilgisayardan Bluetooth cihazı ekleyin. HID hazır olmadan eşleştirme yapmayın.")
+                .setPositiveButton("Görünür yap",(d,w)->makeDiscoverable())
                 .setNegativeButton("İptal",null).show();return;
         }
         String[] names=new String[list.size()];
@@ -397,12 +409,13 @@ public class MainActivity extends Activity {
         new AlertDialog.Builder(this).setTitle("Eşleşmiş cihaz seç").setItems(names,(d,which)->{
             selected=list.get(which);getPreferences(0).edit().putString("device",selected.getAddress()).apply();
             connectAttempts=0;updateStatus();if(hid!=null && registered)connectHid();
-        }).setNeutralButton("Bluetooth Ayarları",(d,w)->startActivity(new Intent(android.provider.Settings.ACTION_BLUETOOTH_SETTINGS)))
+        }).setNeutralButton("Yeni cihaz / görünür yap",(d,w)->makeDiscoverable())
           .setNegativeButton("İptal",null).show();
     }
     @Override public void onRequestPermissionsResult(int request,String[] permissions,int[] results){
         super.onRequestPermissionsResult(request,permissions,results);
         if(request==42&&results.length>0&&results[0]==PackageManager.PERMISSION_GRANTED)startBluetooth();
+        if(request==43&&results.length>0&&results[0]==PackageManager.PERMISSION_GRANTED)makeDiscoverable();
     }
     private static class TouchSurface extends View {
         private final Paint paint=new Paint(3);
