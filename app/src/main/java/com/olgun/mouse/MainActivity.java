@@ -49,7 +49,7 @@ public class MainActivity extends Activity {
     private boolean resetPending;
     private final StringBuilder hidTrace=new StringBuilder();
     private void trace(String message){String line=SystemClock.elapsedRealtime()+" "+message;android.util.Log.i(TAG,line);if(hidTrace.length()>12000)hidTrace.delete(0,6000);hidTrace.append(line).append('\n');}
-    private void showHidDiagnostics(){ActivityManager.RunningAppProcessInfo info=new ActivityManager.RunningAppProcessInfo();ActivityManager.getMyMemoryState(info);String report="Mouse HID diagnostic v2\nAndroid SDK: "+Build.VERSION.SDK_INT+"\nModel: "+Build.MODEL+"\nProcess importance: "+info.importance+"\nHID proxy: "+(hid!=null)+"\nRegistered: "+registered+"\n"+hidTrace;new AlertDialog.Builder(this).setTitle("HID tanılama").setMessage(report).setPositiveButton("Kopyala",(d,w)->((android.content.ClipboardManager)getSystemService(CLIPBOARD_SERVICE)).setPrimaryClip(ClipData.newPlainText("HID diagnostic",report))).setNegativeButton("Kapat",null).show();}
+    private void showHidDiagnostics(){ActivityManager.RunningAppProcessInfo info=new ActivityManager.RunningAppProcessInfo();ActivityManager.getMyMemoryState(info);String report="Mouse HID diagnostic v3\nAndroid SDK: "+Build.VERSION.SDK_INT+"\nModel: "+Build.MODEL+"\nProcess importance: "+info.importance+"\nHID proxy: "+(hid!=null)+"\nRegistered: "+registered+"\n"+hidTrace;new AlertDialog.Builder(this).setTitle("HID tanılama").setMessage(report).setPositiveButton("Kopyala",(d,w)->((android.content.ClipboardManager)getSystemService(CLIPBOARD_SERVICE)).setPrimaryClip(ClipData.newPlainText("HID diagnostic",report))).setNegativeButton("Kapat",null).show();}
     private final Runnable recovery = new Runnable(){ public void run(){ if(shuttingDown)return; try{ if(visible)maintainBluetooth(); }catch(Exception e){ diagnostic="Bluetooth yeniden hazırlanıyor"; updateStatus(); } handler.postDelayed(this,5000); }};
     @Override protected void onResume(){super.onResume();visible=true;handler.removeCallbacks(recovery);handler.post(recovery);}
     @Override protected void onPause(){visible=false;super.onPause();}
@@ -66,7 +66,7 @@ public class MainActivity extends Activity {
     private String lastTyped="";
     private long nextKeyTime=0;
     private int sentKeyCount=0;
-    private final Executor executor = command -> handler.post(command);
+    private final ExecutorService executor = Executors.newSingleThreadExecutor();
     private static final byte[] MOUSE_DESCRIPTOR = new byte[] {
         0x05,0x01, 0x09,0x02, (byte)0xA1,0x01, (byte)0x85,0x01, 0x09,0x01, (byte)0xA1,0x00,
         0x05,0x09, 0x19,0x01, 0x29,0x03, 0x15,0x00, 0x25,0x01,
@@ -96,8 +96,8 @@ public class MainActivity extends Activity {
         }
         @Override public void onConnectionStateChanged(BluetoothDevice device, int state) {
             runOnUiThread(() -> {
-                lastHidState=state;
-                if (state == BluetoothProfile.STATE_CONNECTED) {if(selected!=null && !selected.equals(device)){if(hid!=null)hid.disconnect(device);return;} if(selected==null){selected=device;getPreferences(0).edit().putString("device",device.getAddress()).apply();} connected = device;hidConnected = true;diagnostic = "HID bağlı";connectAttempts = 0;}
+                trace("onConnectionStateChanged state="+state);lastHidState=state;
+                if (state == BluetoothProfile.STATE_CONNECTED) {if(selected!=null && !selected.equals(device)){if(hid!=null)hid.disconnect(device);return;} if(selected==null){selected=device;getPreferences(0).edit().putString("device",device.getAddress()).apply();} registered=true;registrationPending=false;connected = device;hidConnected = true;diagnostic = "HID bağlı";connectAttempts = 0;}
                 else if(state == BluetoothProfile.STATE_CONNECTING){diagnostic="HID bağlanıyor";}
                 else if(state == BluetoothProfile.STATE_DISCONNECTING){diagnostic="HID ayrılıyor";}
                 else if(state == BluetoothProfile.STATE_DISCONNECTED){if(connected != null && connected.equals(device))connected=null;hidConnected=false;diagnostic="HID bağlantısı kurulamadı";}
@@ -246,8 +246,15 @@ public class MainActivity extends Activity {
     private void registerHid(){
         if(hid==null || registered || !visible || resetPending)return;
         long now=SystemClock.elapsedRealtime();
-        if(registrationPending && now-registrationStarted<20000)return;
-        registrationPending=false;
+        if(registrationPending){
+            if(now-registrationStarted>20000){diagnostic="HID yanıtı gelmedi • Bağlantı kontrol ediliyor";updateStatus();}
+            if(selected!=null && selected.getBondState()==BluetoothDevice.BOND_BONDED){
+                int state=hid.getConnectionState(selected);
+                if(state==BluetoothProfile.STATE_CONNECTED){registered=true;registrationPending=false;connected=selected;hidConnected=true;trace("Confirmed HID connected without registration callback");updateStatus();return;}
+                if(state==BluetoothProfile.STATE_DISCONNECTED && now-lastRequest>=10000){lastRequest=now;trace("Pending registration: connect returned "+hid.connect(selected));}
+            }
+            return;
+        }
         if(now-lastRequest<5000)return;
         lastRequest=now;
         if(registrationFailures>=6){diagnostic="HID kayıt reddi • Eşleş'e uzun basın";updateStatus();return;}
@@ -466,6 +473,7 @@ public class MainActivity extends Activity {
         shuttingDown=true;
         handler.removeCallbacksAndMessages(null);
         if(hid!=null){try{hid.unregisterApp();if(adapter!=null)adapter.closeProfileProxy(BluetoothProfile.HID_DEVICE,hid);}catch(Exception ignored){}}
+        executor.shutdown();
         super.onDestroy();
     }
 }
