@@ -4,6 +4,7 @@ import android.Manifest;
 import android.app.*;
 import android.os.*;
 import android.bluetooth.*;
+import android.bluetooth.le.*;
 import android.content.*;
 import android.content.pm.PackageManager;
 import android.content.pm.ActivityInfo;
@@ -47,9 +48,76 @@ public class MainActivity extends Activity {
     private int registrationFailures;
     private long registrationStarted;
     private boolean resetPending;
+    private boolean bleMode, bleAdvertising;
+    private BluetoothGattServer gatt;
+    private BluetoothLeAdvertiser advertiser;
+    private BluetoothDevice bleHost;
+    private final Set<Integer> subscriptions=new HashSet<>();
+    private final Map<Integer,BluetoothGattCharacteristic> bleReports=new HashMap<>();
+    private static UUID uuid(int n){return UUID.fromString(String.format(java.util.Locale.US,"%08x-0000-1000-8000-00805f9b34fb",n));}
+    private BluetoothGattCharacteristic characteristic(int id,int props,int perms,byte[] value){
+        BluetoothGattCharacteristic c=new BluetoothGattCharacteristic(uuid(id),props,perms);c.setValue(value);return c;
+    }
+    private final AdvertiseCallback advCallback=new AdvertiseCallback(){
+        public void onStartSuccess(AdvertiseSettings settings){handler.post(()->{if(!bleMode)return;bleAdvertising=true;diagnostic="BLE HID hazır • Bilgisayardan cihaz ekleyin";updateStatus();});}
+        public void onStartFailure(int error){handler.post(()->bleError("BLE yayın hatası "+error));}
+    };
+    private void bleError(String message){trace(message);stopBle();diagnostic=message;updateStatus();}
+    private void stopBle(){bleMode=false;bleAdvertising=false;subscriptions.clear();bleReports.clear();bleHost=null;hidConnected=false;connected=null;try{if(advertiser!=null)advertiser.stopAdvertising(advCallback);if(gatt!=null)gatt.close();}catch(Exception e){trace(e.toString());}gatt=null;}
+    private void startBle(){
+        if(bleMode)return;
+        if(Build.VERSION.SDK_INT>=31 && checkSelfPermission(Manifest.permission.BLUETOOTH_ADVERTISE)!=PackageManager.PERMISSION_GRANTED){requestPermissions(new String[]{Manifest.permission.BLUETOOTH_ADVERTISE},46);return;}
+        try{
+            bleMode=true;registered=false;registrationPending=false;hidConnected=false;connected=null;
+            if(hid!=null){hid.unregisterApp();adapter.closeProfileProxy(BluetoothProfile.HID_DEVICE,hid);hid=null;}
+            advertiser=adapter.getBluetoothLeAdvertiser();
+            if(advertiser==null){bleError("BLE çevre birimi desteği yok");return;}
+            gatt=((BluetoothManager)getSystemService(BLUETOOTH_SERVICE)).openGattServer(this,gattCallback);
+            if(gatt==null){bleError("BLE GATT sunucusu açılamadı");return;}
+            BluetoothGattService service=new BluetoothGattService(uuid(0x1812),BluetoothGattService.SERVICE_TYPE_PRIMARY);
+            int read=BluetoothGattCharacteristic.PROPERTY_READ, enc=BluetoothGattCharacteristic.PERMISSION_READ_ENCRYPTED;
+            service.addCharacteristic(characteristic(0x2a4a,read,enc,new byte[]{0x11,1,0,2}));
+            service.addCharacteristic(characteristic(0x2a4b,read,enc,combinedDescriptor()));
+            service.addCharacteristic(characteristic(0x2a4c,BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE,BluetoothGattCharacteristic.PERMISSION_WRITE_ENCRYPTED,new byte[]{0}));
+            for(int id=1;id<=2;id++){
+                BluetoothGattCharacteristic c=characteristic(0x2a4d,read|BluetoothGattCharacteristic.PROPERTY_NOTIFY,enc,new byte[id==1?4:8]);
+                BluetoothGattDescriptor ref=new BluetoothGattDescriptor(uuid(0x2908),enc);ref.setValue(new byte[]{(byte)id,1});c.addDescriptor(ref);
+                BluetoothGattDescriptor ccc=new BluetoothGattDescriptor(uuid(0x2902),enc|BluetoothGattDescriptor.PERMISSION_WRITE_ENCRYPTED);ccc.setValue(new byte[]{0,0});c.addDescriptor(ccc);
+                service.addCharacteristic(c);bleReports.put(id,c);
+            }
+            diagnostic="BLE HID kaydı hazırlanıyor";updateStatus();
+            if(!gatt.addService(service))bleError("Android BLE HID servisini reddetti");
+        }catch(Exception e){bleError("BLE HID kullanılamıyor: "+e.getClass().getSimpleName());}
+    }
+    private final BluetoothGattServerCallback gattCallback=new BluetoothGattServerCallback(){
+        public void onServiceAdded(int status,BluetoothGattService service){handler.post(()->{
+            if(!bleMode)return;if(status!=BluetoothGatt.GATT_SUCCESS){bleError("BLE HID kayıt hatası "+status);return;}
+            try{advertiser.startAdvertising(new AdvertiseSettings.Builder().setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_LOW_LATENCY).setConnectable(true).build(),new AdvertiseData.Builder().addServiceUuid(new ParcelUuid(uuid(0x1812))).build(),advCallback);}catch(Exception e){bleError("BLE yayın başlatılamadı");}
+        });}
+        public void onConnectionStateChange(BluetoothDevice d,int status,int state){handler.post(()->{
+            if(!bleMode||gatt==null)return;
+            if(state==BluetoothProfile.STATE_CONNECTED){if(bleHost!=null&&!bleHost.equals(d)||selected!=null&&!selected.equals(d)){gatt.cancelConnection(d);return;}bleHost=d;subscriptions.clear();}
+            else if(bleHost!=null&&bleHost.equals(d)){bleHost=null;subscriptions.clear();hidConnected=false;connected=null;diagnostic="BLE HID yeniden bağlantı bekliyor";updateStatus();}
+        });}
+        public void onCharacteristicReadRequest(BluetoothDevice d,int request,int offset,BluetoothGattCharacteristic c){handler.post(()->respond(d,request,offset,c.getValue()));}
+        public void onDescriptorReadRequest(BluetoothDevice d,int request,int offset,BluetoothGattDescriptor desc){handler.post(()->respond(d,request,offset,desc.getValue()));}
+        public void onDescriptorWriteRequest(BluetoothDevice d,int request,BluetoothGattDescriptor desc,boolean prepared,boolean response,int offset,byte[] value){handler.post(()->{
+            if(gatt==null)return;
+            boolean ok=!prepared&&offset==0&&value.length==2&&desc.getUuid().equals(uuid(0x2902))&&d.equals(bleHost)&&d.getBondState()==BluetoothDevice.BOND_BONDED;
+            if(ok){for(int id:bleReports.keySet())if(bleReports.get(id)==desc.getCharacteristic()){if(value[0]==1&&value[1]==0)subscriptions.add(id);else subscriptions.remove(id);}
+                desc.setValue(value);
+                hidConnected=subscriptions.contains(1)&&subscriptions.contains(2);
+                if(hidConnected){selected=d;connected=d;getPreferences(0).edit().putString("device",d.getAddress()).apply();diagnostic="BLE HID bağlı";}updateStatus();}
+            if(response)gatt.sendResponse(d,request,ok?0:BluetoothGatt.GATT_FAILURE,0,null);
+        });}
+        public void onCharacteristicWriteRequest(BluetoothDevice d,int request,BluetoothGattCharacteristic c,boolean prepared,boolean response,int offset,byte[] value){handler.post(()->{if(gatt!=null&&response)gatt.sendResponse(d,request,BluetoothGatt.GATT_FAILURE,0,null);});}
+    };
+    private void respond(BluetoothDevice d,int request,int offset,byte[] value){if(gatt==null)return;if(value==null||offset<0||offset>value.length)gatt.sendResponse(d,request,BluetoothGatt.GATT_INVALID_OFFSET,offset,null);else gatt.sendResponse(d,request,0,offset,Arrays.copyOfRange(value,offset,value.length));}
+    private boolean sendBle(int id,byte[] value){if(gatt==null||bleHost==null||!hidConnected||!subscriptions.contains(id))return false;BluetoothGattCharacteristic c=bleReports.get(id);c.setValue(value);return gatt.notifyCharacteristicChanged(bleHost,c,false);}
+
     private final StringBuilder hidTrace=new StringBuilder();
     private void trace(String message){String line=SystemClock.elapsedRealtime()+" "+message;android.util.Log.i(TAG,line);if(hidTrace.length()>12000)hidTrace.delete(0,6000);hidTrace.append(line).append('\n');}
-    private void showHidDiagnostics(){ActivityManager.RunningAppProcessInfo info=new ActivityManager.RunningAppProcessInfo();ActivityManager.getMyMemoryState(info);String report="Mouse HID diagnostic v3\nAndroid SDK: "+Build.VERSION.SDK_INT+"\nModel: "+Build.MODEL+"\nProcess importance: "+info.importance+"\nHID proxy: "+(hid!=null)+"\nRegistered: "+registered+"\n"+hidTrace;new AlertDialog.Builder(this).setTitle("HID tanılama").setMessage(report).setPositiveButton("Kopyala",(d,w)->((android.content.ClipboardManager)getSystemService(CLIPBOARD_SERVICE)).setPrimaryClip(ClipData.newPlainText("HID diagnostic",report))).setNegativeButton("Kapat",null).show();}
+    private void showHidDiagnostics(){ActivityManager.RunningAppProcessInfo info=new ActivityManager.RunningAppProcessInfo();ActivityManager.getMyMemoryState(info);String report="Mouse HID diagnostic v4\nAndroid SDK: "+Build.VERSION.SDK_INT+"\nModel: "+Build.MODEL+"\nProcess importance: "+info.importance+"\nHID proxy: "+(hid!=null)+"\nRegistered: "+registered+"\n"+hidTrace;new AlertDialog.Builder(this).setTitle("HID tanılama").setMessage(report).setPositiveButton("Kopyala",(d,w)->((android.content.ClipboardManager)getSystemService(CLIPBOARD_SERVICE)).setPrimaryClip(ClipData.newPlainText("HID diagnostic",report))).setNegativeButton("Kapat",null).show();}
     private final Runnable recovery = new Runnable(){ public void run(){ if(shuttingDown)return; try{ if(visible)maintainBluetooth(); }catch(Exception e){ diagnostic="Bluetooth yeniden hazırlanıyor"; updateStatus(); } handler.postDelayed(this,5000); }};
     @Override protected void onResume(){super.onResume();visible=true;handler.removeCallbacks(recovery);handler.post(recovery);}
     @Override protected void onPause(){visible=false;super.onPause();}
@@ -92,11 +160,11 @@ public class MainActivity extends Activity {
             handler.post(()->{if(hid!=null)hid.reportError(device,(byte)(2));});
         }
         @Override public void onAppStatusChanged(BluetoothDevice plugged, boolean registered) {
-            runOnUiThread(() -> { if(shuttingDown)return; registrationPending=false; trace("onAppStatusChanged registered="+registered); MainActivity.this.registered = registered; if(registered){registrationFailures=0;resetPending=false;} diagnostic = registered ? "HID hazır" : "HID kaydı kapandı"; if(!registered){hidConnected=false;connected=null;} updateStatus(); if (registered && selected != null && hid != null) connectHid(); if(registered && discoverRequested && visible){discoverRequested=false;makeDiscoverable();} });
+            runOnUiThread(() -> { if(shuttingDown || bleMode)return; registrationPending=false; trace("onAppStatusChanged registered="+registered); MainActivity.this.registered = registered; if(registered){registrationFailures=0;resetPending=false;} diagnostic = registered ? "HID hazır" : "HID kaydı kapandı"; if(!registered){hidConnected=false;connected=null;} updateStatus(); if (registered && selected != null && hid != null) connectHid(); if(registered && discoverRequested && visible){discoverRequested=false;makeDiscoverable();} });
         }
         @Override public void onConnectionStateChanged(BluetoothDevice device, int state) {
             runOnUiThread(() -> {
-                trace("onConnectionStateChanged state="+state);lastHidState=state;
+                if(bleMode)return;trace("onConnectionStateChanged state="+state);lastHidState=state;
                 if (state == BluetoothProfile.STATE_CONNECTED) {if(selected!=null && !selected.equals(device)){if(hid!=null)hid.disconnect(device);return;} if(selected==null){selected=device;getPreferences(0).edit().putString("device",device.getAddress()).apply();} registered=true;registrationPending=false;connected = device;hidConnected = true;diagnostic = "HID bağlı";connectAttempts = 0;}
                 else if(state == BluetoothProfile.STATE_CONNECTING){diagnostic="HID bağlanıyor";}
                 else if(state == BluetoothProfile.STATE_DISCONNECTING){diagnostic="HID ayrılıyor";}
@@ -165,6 +233,7 @@ public class MainActivity extends Activity {
             } else {
                 closeDeadline=0;closeButton.setText("Kapat");
                 shuttingDown=true;
+        if(bleMode)stopBle();
                 if(hid!=null && connected!=null)hid.disconnect(connected);
                 connected=null;hidConnected=false;updateStatus();
                 finishAndRemoveTask();
@@ -215,6 +284,7 @@ public class MainActivity extends Activity {
             report(dx,dy,0);x-=dx;y-=dy;}
     }
     private void report(int dx,int dy,int wheel){
+        if(bleMode){sendBle(1,new byte[]{(byte)buttons,(byte)dx,(byte)dy,(byte)wheel});return;}
         if(hid==null||connected==null||!hidConnected){if(deviceLabel!=null)deviceLabel.setText(registered ? "HID bağlantısı yok: Windows fare olarak bağlanmadı" : "HID kaydı başarısız: cihaz desteğini kontrol edin");return;}
         try{boolean sent=hid.sendReport(connected,1,new byte[]{(byte)buttons,(byte)dx,(byte)dy,(byte)wheel});
             if(!sent)deviceLabel.setText("HID raporu gönderilemedi");}
@@ -222,6 +292,7 @@ public class MainActivity extends Activity {
     }
     private void updateStatus(){
         if(deviceLabel==null)return;
+        if(bleMode){deviceLabel.setText(hidConnected?"BLE HID • Klavye / Mouse bağlı":diagnostic);return;}
         boolean bonded=selected!=null && (Build.VERSION.SDK_INT<31 || checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT)==PackageManager.PERMISSION_GRANTED) && selected.getBondState()==BluetoothDevice.BOND_BONDED;
         deviceLabel.setText(hidConnected && connected!=null ? "Eşleşme var • Bağlı: "+connected.getName() : bonded ? "Eşleşme var • "+(hid==null?"HID profil servisi bekleniyor":!registered?(diagnostic.isEmpty()?"HID kaydı bekleniyor":diagnostic):diagnostic) : (registered?"HID hazır • Cihaz seçin / eşleştirin":diagnostic.isEmpty()?"HID hazırlanıyor":diagnostic));
     }
@@ -236,6 +307,7 @@ public class MainActivity extends Activity {
         updateStatus();
     }
     private void maintainBluetooth(){
+        if(bleMode){if(!adapter.isEnabled())bleError("Bluetooth kapalı");return;}
         if(adapter==null || (Build.VERSION.SDK_INT>=31 && checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT)!=PackageManager.PERMISSION_GRANTED))return;
         if(!adapter.isEnabled()){registrationFailures=0;registrationPending=false;registered=false;hidConnected=false;connected=null;if(hid!=null){adapter.closeProfileProxy(BluetoothProfile.HID_DEVICE,hid);hid=null;}requestingProxy=false;updateStatus();return;}
         if(hid==null){if(!requestingProxy || SystemClock.elapsedRealtime()-lastRequest>15000)startBluetooth();return;}
@@ -247,7 +319,7 @@ public class MainActivity extends Activity {
         if(hid==null || registered || !visible || resetPending)return;
         long now=SystemClock.elapsedRealtime();
         if(registrationPending){
-            if(now-registrationStarted>20000){diagnostic="HID yanıtı gelmedi • Bağlantı kontrol ediliyor";updateStatus();}
+            if(now-registrationStarted>20000){startBle();return;}
             if(selected!=null && selected.getBondState()==BluetoothDevice.BOND_BONDED){
                 int state=hid.getConnectionState(selected);
                 if(state==BluetoothProfile.STATE_CONNECTED){registered=true;registrationPending=false;connected=selected;hidConnected=true;trace("Confirmed HID connected without registration callback");updateStatus();return;}
@@ -282,6 +354,7 @@ public class MainActivity extends Activity {
         return combined;
     }
     private void sendKeyboardReport(int modifier,int code){
+        if(bleMode){sendBle(2,new byte[]{(byte)modifier,0,(byte)code,0,0,0,0,0});return;}
         if(!hidConnected||connected==null||hid==null)return;
         try{boolean ok=hid.sendReport(connected,2,new byte[]{(byte)modifier,0,(byte)code,0,0,0,0,0});if(!ok)deviceLabel.setText("HID klavye raporu reddedildi (ID 2)");else if(code!=0){sentKeyCount++;}}
         catch(Exception e){deviceLabel.setText("Klavye raporu gönderilemedi");}
@@ -400,7 +473,7 @@ public class MainActivity extends Activity {
         return 0;
     }
     private void startBluetooth(){
-        if(adapter==null || shuttingDown)return;
+        if(adapter==null || shuttingDown || bleMode)return;
         if(Build.VERSION.SDK_INT>=31 && checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT)!=PackageManager.PERMISSION_GRANTED)return;
         if(!adapter.isEnabled())return;
         String addr=getPreferences(0).getString("device",null);
@@ -410,7 +483,7 @@ public class MainActivity extends Activity {
         requestingProxy=adapter.getProfileProxy(this,new BluetoothProfile.ServiceListener(){
             @Override public void onServiceConnected(int profile,BluetoothProfile proxy){
                 requestingProxy=false;
-                if(shuttingDown || hid!=null){adapter.closeProfileProxy(profile,proxy);return;}
+                if(shuttingDown || bleMode || hid!=null){adapter.closeProfileProxy(profile,proxy);return;}
                 trace("HID profile proxy connected");hid=(BluetoothHidDevice)proxy;registered=false;registrationPending=false;lastRequest=-5000;registerHid();updateStatus();
             }
             @Override public void onServiceDisconnected(int profile){requestingProxy=false;hid=null;connected=null;hidConnected=false;registered=false;registrationPending=false;updateStatus();}
@@ -448,6 +521,7 @@ public class MainActivity extends Activity {
     @Override public void onRequestPermissionsResult(int request,String[] permissions,int[] results){
         super.onRequestPermissionsResult(request,permissions,results);
         if(request==42&&results.length>0&&results[0]==PackageManager.PERMISSION_GRANTED)startBluetooth();
+        if(request==46&&results.length>0&&results[0]==PackageManager.PERMISSION_GRANTED)startBle();
         if(request==43&&results.length>0&&results[0]==PackageManager.PERMISSION_GRANTED)makeDiscoverable();
     }
     private static class TouchSurface extends View {
