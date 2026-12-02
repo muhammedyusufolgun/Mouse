@@ -47,7 +47,7 @@ public class MainActivity extends Activity {
     private int registrationFailures;
     private long registrationStarted;
     private boolean resetPending;
-    private final Runnable recovery = new Runnable(){ public void run(){ if(shuttingDown)return; try{ if(visible && hasWindowFocus())maintainBluetooth(); }catch(Exception e){ diagnostic="Bluetooth yeniden hazırlanıyor"; updateStatus(); } handler.postDelayed(this,5000); }};
+    private final Runnable recovery = new Runnable(){ public void run(){ if(shuttingDown)return; try{ if(visible)maintainBluetooth(); }catch(Exception e){ diagnostic="Bluetooth yeniden hazırlanıyor"; updateStatus(); } handler.postDelayed(this,5000); }};
     @Override protected void onResume(){super.onResume();visible=true;handler.removeCallbacks(recovery);handler.post(recovery);}
     @Override protected void onPause(){visible=false;super.onPause();}
     private int lastHidState = BluetoothProfile.STATE_DISCONNECTED;
@@ -79,15 +79,14 @@ public class MainActivity extends Activity {
         0x75,0x01,(byte)0x95,0x08,(byte)0x81,0x02,
         0x75,0x08,(byte)0x95,0x01,(byte)0x81,0x01,
         0x75,0x08,(byte)0x95,0x06,0x15,0x00,0x25,0x65,
-        0x05,0x07,0x19,0x00,0x29,0x65,(byte)0x81,0x00,
-        0x05,0x08,0x19,0x01,0x29,0x05,0x15,0x00,0x25,0x01,0x75,0x01,(byte)0x95,0x05,(byte)0x91,0x02,0x75,0x03,(byte)0x95,0x01,(byte)0x91,0x03,(byte)0xC0
+        0x05,0x07,0x19,0x00,0x29,0x65,(byte)0x81,0x00,(byte)0xC0
     };
     private final BluetoothHidDevice.Callback callback = new BluetoothHidDevice.Callback() {
         @Override public void onGetReport(BluetoothDevice device, byte type, byte id, int bufferSize){
-            handler.post(()->{if(hid==null)return; if(type==1 && (id==1 || id==2))hid.replyReport(device,type,id,new byte[id==1?4:8]);else if(type==2 && id==2)hid.replyReport(device,type,id,new byte[1]);else hid.reportError(device,(byte)2);});
+            handler.post(()->{if(hid==null)return; if(type==1 && (id==1 || id==2))hid.replyReport(device,type,id,new byte[id==1?4:8]);else hid.reportError(device,(byte)2);});
         }
         @Override public void onSetReport(BluetoothDevice device, byte type, byte id, byte[] data){
-            handler.post(()->{if(hid!=null)hid.reportError(device,(byte)(type==2 && id==2 && data.length==1?0:2));});
+            handler.post(()->{if(hid!=null)hid.reportError(device,(byte)(2));});
         }
         @Override public void onAppStatusChanged(BluetoothDevice plugged, boolean registered) {
             runOnUiThread(() -> { if(shuttingDown)return; registrationPending=false; MainActivity.this.registered = registered; if(registered){registrationFailures=0;resetPending=false;} diagnostic = registered ? "HID hazır" : "HID kaydı kapandı"; if(!registered){hidConnected=false;connected=null;} updateStatus(); if (registered && selected != null && hid != null) connectHid(); if(registered && discoverRequested && visible){discoverRequested=false;makeDiscoverable();} });
@@ -241,7 +240,7 @@ public class MainActivity extends Activity {
         connectHid();
     }
     private void registerHid(){
-        if(hid==null || registered || !visible || !hasWindowFocus() || resetPending)return;
+        if(hid==null || registered || !visible || resetPending)return;
         long now=SystemClock.elapsedRealtime();
         if(registrationPending && now-registrationStarted<20000)return;
         registrationPending=false;
@@ -256,9 +255,8 @@ public class MainActivity extends Activity {
             return;
         }
         BluetoothHidDeviceAppSdpSettings sdp=new BluetoothHidDeviceAppSdpSettings("Mouse","Bluetooth Mouse and Keyboard","Olgun",BluetoothHidDevice.SUBCLASS1_COMBO,combinedDescriptor());
-        BluetoothHidDeviceAppQosSettings qos=new BluetoothHidDeviceAppQosSettings(BluetoothHidDeviceAppQosSettings.SERVICE_BEST_EFFORT,800,9,0,11250,BluetoothHidDeviceAppQosSettings.MAX);
         registrationStarted=now;
-        boolean accepted=hid.registerApp(sdp,null,qos,executor,callback);
+        boolean accepted=hid.registerApp(sdp,null,null,executor,callback);
         registrationPending=accepted;
         if(!accepted)registrationFailures++;
         diagnostic=accepted?"HID kayıt yanıtı bekleniyor":"HID kayıt reddi ("+registrationFailures+")";android.util.Log.i(TAG,diagnostic);updateStatus();
