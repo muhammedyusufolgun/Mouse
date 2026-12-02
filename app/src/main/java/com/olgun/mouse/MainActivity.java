@@ -43,7 +43,11 @@ public class MainActivity extends Activity {
     private long connectingSince;
     private static final String TAG="MouseHID";
     private long lastRequest;
-    private final Runnable recovery = new Runnable(){ public void run(){ if(shuttingDown)return; try{ maintainBluetooth(); }catch(Exception e){ diagnostic="Bluetooth yeniden hazırlanıyor"; updateStatus(); } handler.postDelayed(this,5000); }};
+    private boolean registrationPending;
+    private int registrationFailures;
+    private long registrationStarted;
+    private boolean resetPending;
+    private final Runnable recovery = new Runnable(){ public void run(){ if(shuttingDown)return; try{ if(visible && hasWindowFocus())maintainBluetooth(); }catch(Exception e){ diagnostic="Bluetooth yeniden hazırlanıyor"; updateStatus(); } handler.postDelayed(this,5000); }};
     @Override protected void onResume(){super.onResume();visible=true;handler.removeCallbacks(recovery);handler.post(recovery);}
     @Override protected void onPause(){visible=false;super.onPause();}
     private int lastHidState = BluetoothProfile.STATE_DISCONNECTED;
@@ -59,7 +63,7 @@ public class MainActivity extends Activity {
     private String lastTyped="";
     private long nextKeyTime=0;
     private int sentKeyCount=0;
-    private final Executor executor = Executors.newSingleThreadExecutor();
+    private final Executor executor = command -> handler.post(command);
     private static final byte[] MOUSE_DESCRIPTOR = new byte[] {
         0x05,0x01, 0x09,0x02, (byte)0xA1,0x01, (byte)0x85,0x01, 0x09,0x01, (byte)0xA1,0x00,
         0x05,0x09, 0x19,0x01, 0x29,0x03, 0x15,0x00, 0x25,0x01,
@@ -86,7 +90,7 @@ public class MainActivity extends Activity {
             handler.post(()->{if(hid!=null)hid.reportError(device,(byte)(type==2 && id==2 && data.length==1?0:2));});
         }
         @Override public void onAppStatusChanged(BluetoothDevice plugged, boolean registered) {
-            runOnUiThread(() -> { MainActivity.this.registered = registered; diagnostic = registered ? "HID hazır" : "HID kaydı kapandı"; if(!registered){hidConnected=false;connected=null;} updateStatus(); if (registered && selected != null && hid != null) connectHid(); if(registered && discoverRequested && visible){discoverRequested=false;makeDiscoverable();} });
+            runOnUiThread(() -> { if(shuttingDown)return; registrationPending=false; MainActivity.this.registered = registered; if(registered){registrationFailures=0;resetPending=false;} diagnostic = registered ? "HID hazır" : "HID kaydı kapandı"; if(!registered){hidConnected=false;connected=null;} updateStatus(); if (registered && selected != null && hid != null) connectHid(); if(registered && discoverRequested && visible){discoverRequested=false;makeDiscoverable();} });
         }
         @Override public void onConnectionStateChanged(BluetoothDevice device, int state) {
             runOnUiThread(() -> {
@@ -107,6 +111,7 @@ public class MainActivity extends Activity {
         buildUi();
         if (Build.VERSION.SDK_INT >= 31 && checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED)
             requestPermissions(new String[]{Manifest.permission.BLUETOOTH_CONNECT}, 42);
+        else if(adapter!=null && !adapter.isEnabled())startActivityForResult(new Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE),45);
         else startBluetooth();
     }
     private GradientDrawable bg(int color,int stroke) {
@@ -229,20 +234,34 @@ public class MainActivity extends Activity {
     }
     private void maintainBluetooth(){
         if(adapter==null || (Build.VERSION.SDK_INT>=31 && checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT)!=PackageManager.PERMISSION_GRANTED))return;
-        if(!adapter.isEnabled()){registered=false;hidConnected=false;connected=null;if(hid!=null){adapter.closeProfileProxy(BluetoothProfile.HID_DEVICE,hid);hid=null;}requestingProxy=false;updateStatus();return;}
+        if(!adapter.isEnabled()){registrationPending=false;registered=false;hidConnected=false;connected=null;if(hid!=null){adapter.closeProfileProxy(BluetoothProfile.HID_DEVICE,hid);hid=null;}requestingProxy=false;updateStatus();return;}
         if(hid==null){if(!requestingProxy || SystemClock.elapsedRealtime()-lastRequest>15000)startBluetooth();return;}
         if(!registered){registerHid();return;}
         if(selected==null || selected.getBondState()!=BluetoothDevice.BOND_BONDED){Set<BluetoothDevice> hosts=adapter.getBondedDevices();if(hosts.size()==1){BluetoothDevice candidate=hosts.iterator().next();BluetoothClass cls=candidate.getBluetoothClass();if(cls!=null && cls.getMajorDeviceClass()==BluetoothClass.Device.Major.COMPUTER){selected=candidate;getPreferences(0).edit().putString("device",candidate.getAddress()).apply();}}}
         connectHid();
     }
     private void registerHid(){
-        if(hid==null || registered)return;
+        if(hid==null || registered || !visible || !hasWindowFocus() || resetPending)return;
         long now=SystemClock.elapsedRealtime();
-        if(now-lastRequest<4000)return;
+        if(registrationPending && now-registrationStarted<20000)return;
+        registrationPending=false;
+        if(now-lastRequest<5000)return;
         lastRequest=now;
+        if(registrationFailures>0 && registrationFailures%3==0){
+            registrationFailures++;
+            resetPending=true;
+            BluetoothHidDevice old=hid;
+            try{old.unregisterApp();}catch(Exception e){android.util.Log.w(TAG,"HID reset",e);}
+            handler.postDelayed(()->{resetPending=false;if(shuttingDown)return;if(hid==old && !registered){adapter.closeProfileProxy(BluetoothProfile.HID_DEVICE,old);hid=null;requestingProxy=false;startBluetooth();}},2000);
+            return;
+        }
         BluetoothHidDeviceAppSdpSettings sdp=new BluetoothHidDeviceAppSdpSettings("Mouse","Bluetooth Mouse and Keyboard","Olgun",BluetoothHidDevice.SUBCLASS1_COMBO,combinedDescriptor());
-        boolean accepted=hid.registerApp(sdp,null,null,executor,callback);
-        diagnostic=accepted?"HID kayıt yanıtı bekleniyor":"Android HID kaydını reddetti";android.util.Log.i(TAG,diagnostic);updateStatus();
+        BluetoothHidDeviceAppQosSettings qos=new BluetoothHidDeviceAppQosSettings(BluetoothHidDeviceAppQosSettings.SERVICE_BEST_EFFORT,800,9,0,11250,BluetoothHidDeviceAppQosSettings.MAX);
+        registrationStarted=now;
+        boolean accepted=hid.registerApp(sdp,null,qos,executor,callback);
+        registrationPending=accepted;
+        if(!accepted)registrationFailures++;
+        diagnostic=accepted?"HID kayıt yanıtı bekleniyor":"HID kayıt reddi ("+registrationFailures+")";android.util.Log.i(TAG,diagnostic);updateStatus();
     }
     private byte[] combinedDescriptor(){
         byte[] combined=Arrays.copyOf(MOUSE_DESCRIPTOR,MOUSE_DESCRIPTOR.length+KEYBOARD_DESCRIPTOR.length);
@@ -379,9 +398,9 @@ public class MainActivity extends Activity {
             @Override public void onServiceConnected(int profile,BluetoothProfile proxy){
                 requestingProxy=false;
                 if(shuttingDown || hid!=null){adapter.closeProfileProxy(profile,proxy);return;}
-                hid=(BluetoothHidDevice)proxy;registered=false;lastRequest=-5000;registerHid();updateStatus();
+                hid=(BluetoothHidDevice)proxy;registered=false;registrationPending=false;lastRequest=-5000;registerHid();updateStatus();
             }
-            @Override public void onServiceDisconnected(int profile){requestingProxy=false;hid=null;connected=null;hidConnected=false;registered=false;updateStatus();}
+            @Override public void onServiceDisconnected(int profile){requestingProxy=false;hid=null;connected=null;hidConnected=false;registered=false;registrationPending=false;updateStatus();}
         },BluetoothProfile.HID_DEVICE);
     }
     private void makeDiscoverable(){
@@ -439,7 +458,6 @@ public class MainActivity extends Activity {
     @Override protected void onDestroy(){
         shuttingDown=true;
         handler.removeCallbacksAndMessages(null);
-        ((ExecutorService)executor).shutdown();
         if(hid!=null){try{hid.unregisterApp();if(adapter!=null)adapter.closeProfileProxy(BluetoothProfile.HID_DEVICE,hid);}catch(Exception ignored){}}
         super.onDestroy();
     }
